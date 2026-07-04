@@ -1,0 +1,20 @@
+## .NET
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+coverage/
+
+## Logs
+logs/
+*.log
+
+## Environment
+.env
+appsettings.Local.json
+
+## OS
+.DS_Store
+Thumbs.db

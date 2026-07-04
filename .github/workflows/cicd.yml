@@ -1,0 +1,166 @@
+name: CI/CD - ASP.NET Core → IIS
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  PROJECT_PATH: src/TodoApi/TodoApi.csproj
+  TEST_PROJECT: tests/TodoApi.Tests/TodoApi.Tests.csproj
+  PUBLISH_DIR: ./publish
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Job 1 — Build & Test
+  # ─────────────────────────────────────────────
+  build-and-test:
+    name: Build & Test
+    runs-on: windows-latest          # windows runner = no Docker needed
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore dependencies
+        run: dotnet restore ${{ env.PROJECT_PATH }}
+
+      - name: Build
+        run: dotnet build ${{ env.PROJECT_PATH }} --configuration Release --no-restore
+
+      - name: Run unit & integration tests
+        run: >
+          dotnet test ${{ env.TEST_PROJECT }}
+          --configuration Release
+          --no-build
+          --verbosity normal
+          --collect:"XPlat Code Coverage"
+          --results-directory ./coverage
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: ./coverage
+
+  # ─────────────────────────────────────────────
+  # Job 2 — Publish artifact
+  # ─────────────────────────────────────────────
+  publish:
+    name: Publish
+    needs: build-and-test
+    runs-on: windows-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Publish application
+        run: >
+          dotnet publish ${{ env.PROJECT_PATH }}
+          --configuration Release
+          --runtime win-x64
+          --self-contained false
+          --output ${{ env.PUBLISH_DIR }}
+
+      - name: Upload publish artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: todo-api-publish
+          path: ${{ env.PUBLISH_DIR }}
+
+  # ─────────────────────────────────────────────
+  # Job 3 — Deploy to IIS (Staging) via Web Deploy
+  # Runs on: push to develop
+  # ─────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy → Staging (IIS)
+    needs: publish
+    runs-on: windows-latest
+    environment: staging
+    if: github.ref == 'refs/heads/develop'
+
+    steps:
+      - name: Download publish artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: todo-api-publish
+          path: ./publish
+
+      - name: Deploy to IIS via Web Deploy (Staging)
+        run: |
+          # msdeploy.exe must be installed on the runner or your IIS server
+          # Configure these secrets in GitHub → Settings → Secrets:
+          #   IIS_SERVER_STAGING   : e.g. myserver.local or 192.168.1.10
+          #   IIS_APP_PATH_STAGING : e.g. "Default Web Site/TodoApi-Staging"
+          #   IIS_USERNAME         : deploy user
+          #   IIS_PASSWORD         : deploy password
+          & "C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe" `
+            -verb:sync `
+            -source:contentPath="$(Resolve-Path ./publish)" `
+            -dest:contentPath="${{ secrets.IIS_APP_PATH_STAGING }}", `
+                  computerName="https://${{ secrets.IIS_SERVER_STAGING }}:8172/msdeploy.axd", `
+                  userName="${{ secrets.IIS_USERNAME }}", `
+                  password="${{ secrets.IIS_PASSWORD }}", `
+                  authType="Basic" `
+            -enableRule:AppOffline `
+            -allowUntrusted
+        shell: pwsh
+
+  # ─────────────────────────────────────────────
+  # Job 4 — Deploy to IIS (Production)
+  # Runs on: push to main (requires manual approval)
+  # ─────────────────────────────────────────────
+  deploy-production:
+    name: Deploy → Production (IIS)
+    needs: publish
+    runs-on: windows-latest
+    environment: production        # set "Required reviewers" in GitHub Environments
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Download publish artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: todo-api-publish
+          path: ./publish
+
+      - name: Deploy to IIS via Web Deploy (Production)
+        run: |
+          # Secrets needed (GitHub → Settings → Secrets → Actions):
+          #   IIS_SERVER_PROD   : production IIS hostname/IP
+          #   IIS_APP_PATH_PROD : IIS app path, e.g. "Default Web Site/TodoApi"
+          #   IIS_USERNAME      : deploy user
+          #   IIS_PASSWORD      : deploy password
+          & "C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe" `
+            -verb:sync `
+            -source:contentPath="$(Resolve-Path ./publish)" `
+            -dest:contentPath="${{ secrets.IIS_APP_PATH_PROD }}", `
+                  computerName="https://${{ secrets.IIS_SERVER_PROD }}:8172/msdeploy.axd", `
+                  userName="${{ secrets.IIS_USERNAME }}", `
+                  password="${{ secrets.IIS_PASSWORD }}", `
+                  authType="Basic" `
+            -enableRule:AppOffline `
+            -allowUntrusted
+        shell: pwsh
+
+      - name: Smoke test production
+        run: |
+          $response = Invoke-WebRequest -Uri "http://${{ secrets.IIS_SERVER_PROD }}/TodoApi/api/todo" -UseBasicParsing
+          if ($response.StatusCode -ne 200) {
+            Write-Error "Smoke test failed: $($response.StatusCode)"
+            exit 1
+          }
+          Write-Host "Smoke test passed ✓"
+        shell: pwsh
