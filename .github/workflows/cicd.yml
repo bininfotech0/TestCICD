@@ -1,4 +1,19 @@
-name: CI/CD - ASP.NET Core → IIS
+name: CI/CD - ASP.NET Core → IIS (Self-Hosted Runner)
+
+# ──────────────────────────────────────────────────────────────────
+# SELF-HOSTED RUNNER SETUP (one-time, on your IIS Windows server):
+#
+#   1. GitHub repo → Settings → Actions → Runners → New self-hosted runner
+#   2. Choose Windows, follow the commands shown (PowerShell as Admin)
+#   3. Register with labels:  self-hosted, windows, iis
+#   4. Install as a service:  .\svc.ps1 install && .\svc.ps1 start
+#
+# GITHUB SECRETS needed (Settings → Secrets → Actions):
+#   IIS_SITE_PATH_STAGING  : C:\inetpub\wwwroot\TodoApi-Staging
+#   IIS_SITE_PATH_PROD     : C:\inetpub\wwwroot\TodoApi
+#   IIS_APP_POOL_STAGING   : TodoApi-Staging   (App Pool name in IIS)
+#   IIS_APP_POOL_PROD      : TodoApi           (App Pool name in IIS)
+# ──────────────────────────────────────────────────────────────────
 
 on:
   push:
@@ -10,7 +25,7 @@ env:
   DOTNET_VERSION: '8.0.x'
   PROJECT_PATH: src/TodoApi/TodoApi.csproj
   TEST_PROJECT: tests/TodoApi.Tests/TodoApi.Tests.csproj
-  PUBLISH_DIR: ./publish
+  PUBLISH_DIR: ${{ github.workspace }}\publish
 
 jobs:
   # ─────────────────────────────────────────────
@@ -18,7 +33,7 @@ jobs:
   # ─────────────────────────────────────────────
   build-and-test:
     name: Build & Test
-    runs-on: windows-latest          # windows runner = no Docker needed
+    runs-on: [self-hosted, windows, iis]
 
     steps:
       - name: Checkout code
@@ -42,21 +57,21 @@ jobs:
           --no-build
           --verbosity normal
           --collect:"XPlat Code Coverage"
-          --results-directory ./coverage
+          --results-directory ${{ github.workspace }}\coverage
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
-          path: ./coverage
+          path: ${{ github.workspace }}\coverage
 
   # ─────────────────────────────────────────────
-  # Job 2 — Publish artifact
+  # Job 2 — Publish
   # ─────────────────────────────────────────────
   publish:
     name: Publish
     needs: build-and-test
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, iis]
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
 
     steps:
@@ -81,13 +96,14 @@ jobs:
           path: ${{ env.PUBLISH_DIR }}
 
   # ─────────────────────────────────────────────
-  # Job 3 — Deploy to IIS (Staging) via Web Deploy
-  # Runs on: push to develop
+  # Job 3 — Deploy to IIS Staging
+  # Runner IS the IIS server → direct robocopy, no Web Deploy needed
+  # Triggered on: develop branch
   # ─────────────────────────────────────────────
   deploy-staging:
     name: Deploy → Staging (IIS)
     needs: publish
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, iis]
     environment: staging
     if: github.ref == 'refs/heads/develop'
 
@@ -96,37 +112,61 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: todo-api-publish
-          path: ./publish
+          path: ${{ github.workspace }}\publish
 
-      - name: Deploy to IIS via Web Deploy (Staging)
+      - name: Stop IIS App Pool (staging)
         run: |
-          # msdeploy.exe must be installed on the runner or your IIS server
-          # Configure these secrets in GitHub → Settings → Secrets:
-          #   IIS_SERVER_STAGING   : e.g. myserver.local or 192.168.1.10
-          #   IIS_APP_PATH_STAGING : e.g. "Default Web Site/TodoApi-Staging"
-          #   IIS_USERNAME         : deploy user
-          #   IIS_PASSWORD         : deploy password
-          & "C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe" `
-            -verb:sync `
-            -source:contentPath="$(Resolve-Path ./publish)" `
-            -dest:contentPath="${{ secrets.IIS_APP_PATH_STAGING }}", `
-                  computerName="https://${{ secrets.IIS_SERVER_STAGING }}:8172/msdeploy.axd", `
-                  userName="${{ secrets.IIS_USERNAME }}", `
-                  password="${{ secrets.IIS_PASSWORD }}", `
-                  authType="Basic" `
-            -enableRule:AppOffline `
-            -allowUntrusted
+          Import-Module WebAdministration
+          $pool = "${{ secrets.IIS_APP_POOL_STAGING }}"
+          if ((Get-WebAppPoolState -Name $pool).Value -eq 'Started') {
+            Stop-WebAppPool -Name $pool
+            Write-Host "Stopped app pool: $pool"
+            Start-Sleep -Seconds 3
+          }
+        shell: pwsh
+
+      - name: Deploy files to IIS site (staging)
+        run: |
+          $src  = "${{ github.workspace }}\publish\"
+          $dest = "${{ secrets.IIS_SITE_PATH_STAGING }}"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          robocopy $src $dest /MIR /NP /NFL /NDL /R:3 /W:5
+          # robocopy exit codes 0-7 are success
+          if ($LASTEXITCODE -gt 7) { exit $LASTEXITCODE }
+          Write-Host "Files deployed to $dest"
+        shell: pwsh
+
+      - name: Start IIS App Pool (staging)
+        run: |
+          Import-Module WebAdministration
+          $pool = "${{ secrets.IIS_APP_POOL_STAGING }}"
+          Start-WebAppPool -Name $pool
+          Write-Host "Started app pool: $pool"
+        shell: pwsh
+
+      - name: Smoke test staging
+        run: |
+          Start-Sleep -Seconds 5
+          $uri = "http://localhost/${{ secrets.IIS_APP_POOL_STAGING }}/api/todo"
+          try {
+            $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 10
+            if ($r.StatusCode -eq 200) { Write-Host "Smoke test passed ✓ ($uri)" }
+            else { Write-Error "Unexpected status: $($r.StatusCode)"; exit 1 }
+          } catch {
+            Write-Error "Smoke test failed: $_"; exit 1
+          }
         shell: pwsh
 
   # ─────────────────────────────────────────────
-  # Job 4 — Deploy to IIS (Production)
-  # Runs on: push to main (requires manual approval)
+  # Job 4 — Deploy to IIS Production
+  # Requires manual approval (set in GitHub Environments)
+  # Triggered on: main branch
   # ─────────────────────────────────────────────
   deploy-production:
     name: Deploy → Production (IIS)
     needs: publish
-    runs-on: windows-latest
-    environment: production        # set "Required reviewers" in GitHub Environments
+    runs-on: [self-hosted, windows, iis]
+    environment: production          # configure Required Reviewers in GitHub Environments
     if: github.ref == 'refs/heads/main'
 
     steps:
@@ -134,33 +174,46 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: todo-api-publish
-          path: ./publish
+          path: ${{ github.workspace }}\publish
 
-      - name: Deploy to IIS via Web Deploy (Production)
+      - name: Stop IIS App Pool (production)
         run: |
-          # Secrets needed (GitHub → Settings → Secrets → Actions):
-          #   IIS_SERVER_PROD   : production IIS hostname/IP
-          #   IIS_APP_PATH_PROD : IIS app path, e.g. "Default Web Site/TodoApi"
-          #   IIS_USERNAME      : deploy user
-          #   IIS_PASSWORD      : deploy password
-          & "C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe" `
-            -verb:sync `
-            -source:contentPath="$(Resolve-Path ./publish)" `
-            -dest:contentPath="${{ secrets.IIS_APP_PATH_PROD }}", `
-                  computerName="https://${{ secrets.IIS_SERVER_PROD }}:8172/msdeploy.axd", `
-                  userName="${{ secrets.IIS_USERNAME }}", `
-                  password="${{ secrets.IIS_PASSWORD }}", `
-                  authType="Basic" `
-            -enableRule:AppOffline `
-            -allowUntrusted
+          Import-Module WebAdministration
+          $pool = "${{ secrets.IIS_APP_POOL_PROD }}"
+          if ((Get-WebAppPoolState -Name $pool).Value -eq 'Started') {
+            Stop-WebAppPool -Name $pool
+            Write-Host "Stopped app pool: $pool"
+            Start-Sleep -Seconds 3
+          }
+        shell: pwsh
+
+      - name: Deploy files to IIS site (production)
+        run: |
+          $src  = "${{ github.workspace }}\publish\"
+          $dest = "${{ secrets.IIS_SITE_PATH_PROD }}"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          robocopy $src $dest /MIR /NP /NFL /NDL /R:3 /W:5
+          if ($LASTEXITCODE -gt 7) { exit $LASTEXITCODE }
+          Write-Host "Files deployed to $dest"
+        shell: pwsh
+
+      - name: Start IIS App Pool (production)
+        run: |
+          Import-Module WebAdministration
+          $pool = "${{ secrets.IIS_APP_POOL_PROD }}"
+          Start-WebAppPool -Name $pool
+          Write-Host "Started app pool: $pool"
         shell: pwsh
 
       - name: Smoke test production
         run: |
-          $response = Invoke-WebRequest -Uri "http://${{ secrets.IIS_SERVER_PROD }}/TodoApi/api/todo" -UseBasicParsing
-          if ($response.StatusCode -ne 200) {
-            Write-Error "Smoke test failed: $($response.StatusCode)"
-            exit 1
+          Start-Sleep -Seconds 5
+          $uri = "http://localhost/${{ secrets.IIS_APP_POOL_PROD }}/api/todo"
+          try {
+            $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 10
+            if ($r.StatusCode -eq 200) { Write-Host "Smoke test passed ✓ ($uri)" }
+            else { Write-Error "Unexpected status: $($r.StatusCode)"; exit 1 }
+          } catch {
+            Write-Error "Smoke test failed: $_"; exit 1
           }
-          Write-Host "Smoke test passed ✓"
         shell: pwsh
