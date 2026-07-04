@@ -29,63 +29,41 @@ GitHub Actions (self-hosted runner — the IIS box itself)
 | Requirement | Notes |
 |---|---|
 | Windows 10/11 or Windows Server 2019+ | Runner must be Windows |
-| IIS enabled | Script `02_setup_iis.ps1` handles this |
-| .NET Hosting Bundle | Download from https://dotnet.microsoft.com/download — must match your app's TFM |
+| IIS enabled + Hosting Bundle | Script `03_elevated_full_setup.ps1` handles both |
 | Git | https://git-scm.com |
 | GitHub repo | Existing repo with your ASP.NET Core app |
 
 ---
 
-## Step 1 — Install the .NET Hosting Bundle
+## Step 1 — IIS + Hosting Bundle
 
-1. Go to https://dotnet.microsoft.com/en-us/download/dotnet
-2. Choose your .NET version (e.g. .NET 8)
-3. Under **Runtime**, click **ASP.NET Core Runtime → Hosting Bundle**
-4. Run the installer, then open an elevated PowerShell and run:
-
-```powershell
-iisreset
-```
-
-This registers the ASP.NET Core Module (ANCM) with IIS.
+Handled by `03_elevated_full_setup.ps1` in Step 2 below — it enables IIS
+features, downloads and silently installs the ASP.NET Core 8 Hosting Bundle
+(registers the ASP.NET Core Module / ANCM with IIS) if not already present,
+and runs `iisreset` at the end. No manual download needed.
 
 ---
 
-## Step 2 — Set Up IIS (`02_setup_iis.ps1`)
+## Step 2 — Set Up IIS + Hosting Bundle (`03_elevated_full_setup.ps1`)
 
-The pipeline deploys to two environments, so run this script **twice** (edit the
-variables, run, edit again, run again) — once for staging, once for production:
-
-```powershell
-# Run 1 — staging
-$SITE_NAME     = "TodoApi-Staging"
-$SITE_PORT     = 8081
-$SITE_PATH     = "C:\inetpub\wwwroot\TodoApi-Staging"
-$APP_POOL_NAME = "TodoApi-Staging"
-```
+For this repo specifically (needs both a staging and a production site), run
+the consolidated script once, as Administrator:
 
 ```powershell
-# Run 2 — production
-$SITE_NAME     = "TodoApi"
-$SITE_PORT     = 80
-$SITE_PATH     = "C:\inetpub\wwwroot\TodoApi"
-$APP_POOL_NAME = "TodoApi"
+.\03_elevated_full_setup.ps1
 ```
 
-Run as Administrator each time:
-
-```powershell
-.\02_setup_iis.ps1
-```
-
-What it does:
+It is idempotent (safe to re-run) and does everything in one shot:
 - Enables all required IIS Windows features (management tools, ASP.NET Core hosting deps)
-- Creates an App Pool with **No Managed Code** (required for ASP.NET Core)
-- Creates the IIS website bound to the specified port
-- Grants `IIS AppPool\<name>` full control over the deploy folder
+- Downloads + silently installs the **ASP.NET Core 8 Hosting Bundle** (ANCM v2) if not already present
+- Creates `TodoApi-Staging` (port 8081) and `TodoApi` (port 80) app pools + sites, **No Managed Code**
+- Grants `IIS AppPool\<name>` full control over each deploy folder
+- Runs `iisreset` at the end
 
-You still need to install the **ASP.NET Core Hosting Bundle** separately (Step 1) —
-Windows optional features don't include the ASP.NET Core Module (ANCM).
+`02_setup_iis.ps1` is kept as a generic single-site/single-pool template if you
+reuse this repo's scaffolding for a different app with only one environment —
+edit `$SITE_NAME` / `$SITE_PORT` / `$SITE_PATH` / `$APP_POOL_NAME` at the top and
+run it as Administrator (once per environment).
 
 ---
 
@@ -229,6 +207,7 @@ script to keep in sync.
 | File | Purpose | Where in repo |
 |---|---|---|
 | `.github/workflows/cicd.yml` | GitHub Actions pipeline (build/test/publish/deploy, inline IIS deploy) | Committed |
-| `01_install_runner.ps1` | One-time self-hosted runner install | Run locally as Admin, don't commit (fill in real token first) |
-| `02_setup_iis.ps1` | One-time IIS features + site/app pool setup | Run locally as Admin |
-| `push-to-github.ps1` | One-time helper to push this repo to GitHub | Run locally, don't commit |
+| `01_install_runner.ps1` | One-time self-hosted runner install (config + service) | Run locally as Admin, edit in the real token first |
+| `03_elevated_full_setup.ps1` | One-shot: IIS features + Hosting Bundle + staging/prod sites | Run locally as Admin |
+| `02_setup_iis.ps1` | Generic single-site template (kept for reuse in other projects) | Run locally as Admin |
+| `push-to-github.ps1` | One-time helper to push this repo to GitHub | Run locally |

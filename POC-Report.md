@@ -113,41 +113,42 @@ Full setup guide: [GitHub-IIS-CICD-Setup-Guide.md](GitHub-IIS-CICD-Setup-Guide.m
 ## 5. Remaining Steps (require Administrator + a live GitHub token — run these yourself)
 
 These could not be executed in this session because it is not elevated and has
-no GitHub-issued runner token. Run in an **elevated PowerShell** on this machine,
-in order:
+no GitHub-issued runner token. Progress made without elevation: the runner
+package (v2.335.1) is already downloaded and extracted to `C:\actions-runner`
+(no admin needed for that part — only `config.cmd`/`svc.cmd install` need it).
 
-### 5.1 Install the ASP.NET Core Hosting Bundle
-```
-https://dotnet.microsoft.com/en-us/download/dotnet  →  .NET 8  →  Hosting Bundle installer
-iisreset
-```
-
-### 5.2 Set up IIS sites (run twice — staging, then production)
-Edit the variables at the top of `02_setup_iis.ps1`, then:
+### 5.1 Create the GitHub repo (blocking — confirmed missing)
+`git ls-remote origin` returned `Repository not found` for
+`bininfotech0/TestCICD`. Create it empty (no README) at github.com/new, then
+push:
 ```powershell
-.\02_setup_iis.ps1
-```
-See guide Step 2 for the exact staging/production variable values.
-
-### 5.3 Create the GitHub repo (if not already created) and push
-```powershell
-# Confirm https://github.com/bininfotech0/TestCICD exists first (empty repo)
 git push -u origin main
 ```
 
-### 5.4 Register the self-hosted runner
+### 5.2 One-shot elevated IIS + Hosting Bundle setup
+Right-click `03_elevated_full_setup.ps1` → **Run with PowerShell** (as
+Administrator), or from an Admin PowerShell:
+```powershell
+.\03_elevated_full_setup.ps1
+```
+Idempotent — enables IIS features, installs the Hosting Bundle if missing,
+creates both `TodoApi-Staging` (port 8081) and `TodoApi` (port 80) sites/pools,
+runs `iisreset`.
+
+### 5.3 Register the self-hosted runner
 Get a token from **Repo → Settings → Actions → Runners → New self-hosted runner**,
-fill it into `01_install_runner.ps1`, then:
+fill it into `$RUNNER_TOKEN` in `01_install_runner.ps1` (owner/repo are already
+filled in), then run as Administrator:
 ```powershell
 .\01_install_runner.ps1
 ```
 Confirm it shows **Idle** at `.../settings/actions/runners`.
 
-### 5.5 Add GitHub Secrets
+### 5.4 Add GitHub Secrets
 `IIS_SITE_PATH_STAGING`, `IIS_SITE_PATH_PROD`, `IIS_APP_POOL_STAGING`, `IIS_APP_POOL_PROD`
 — see guide Step 4 for values. Configure `staging`/`production` Environments.
 
-### 5.6 Trigger the pipeline
+### 5.5 Trigger the pipeline
 ```powershell
 git push origin main    # or a develop branch push for staging
 ```
